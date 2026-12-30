@@ -50,7 +50,24 @@ export type FailReason =
   | 'wrong_answer'
   | 'unreduced_fraction'
   | 'voice_missing'
+  | 'pitch_mismatch'
   | 'both_failed';
+
+export type PitchRank = 'SS' | 'S' | 'A' | 'B' | 'FAIL';
+
+export interface PitchAnalysisResult {
+  score: number; // 0..100 integer
+  passed: boolean;
+  rank: PitchRank;
+  rankLabel: string;
+  rankComment: string;
+  hasPlayerCurve: boolean;
+  playerCurve: number[]; // 64 points (relative semitones, mean 0), empty if not captured
+  referenceCurve: number[]; // 64 points from referencePitch.json
+  utteranceDurationSec: number;
+  dtwMeanErrorSt: number;
+  correlation: number;
+}
 
 export interface GameResult {
   cleared: boolean;
@@ -60,6 +77,7 @@ export interface GameResult {
   recognizedText: string;
   elapsedMs: number;
   remainingMs: number;
+  pitch?: PitchAnalysisResult;
   failReason?: FailReason;
   failTitle?: string;
   failDetail?: string;

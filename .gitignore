@@ -5,6 +5,14 @@ node_modules/
 dist/
 dist-ssr/
 
+# Raw audio files (copyright protection — never commit source audio to GitHub)
+*.mp3
+*.wav
+*.m4a
+*.ogg
+*.aac
+*.flac
+
 # Local env & logs
 *.local
 *.log

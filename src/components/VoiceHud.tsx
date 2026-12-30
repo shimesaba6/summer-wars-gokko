@@ -9,6 +9,10 @@ interface VoiceHudProps {
   latestTranscript: string;
   voiceArmed: boolean;
   armedProgress: number;
+  livePitchHz?: number | null;
+  liveRms?: number;
+  isPitchTracking?: boolean;
+  pitchTrackerError?: string | null;
 }
 
 export const VoiceHud: React.FC<VoiceHudProps> = ({
@@ -19,9 +23,19 @@ export const VoiceHud: React.FC<VoiceHudProps> = ({
   latestTranscript,
   voiceArmed,
   armedProgress,
+  livePitchHz = null,
+  liveRms = 0,
+  isPitchTracking = false,
+  pitchTrackerError = null,
 }) => {
   const isError =
-    !supported || micStatus === 'denied' || micStatus === 'error' || micStatus === 'unsupported';
+    !supported ||
+    micStatus === 'denied' ||
+    micStatus === 'error' ||
+    micStatus === 'unsupported';
+
+  const activeAudio = isHearingSound || liveRms > 0.015;
+  const levelPercent = Math.min(100, Math.round(liveRms * 520));
 
   return (
     <div
@@ -34,7 +48,7 @@ export const VoiceHud: React.FC<VoiceHudProps> = ({
       }`}
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
-        {/* Left: Mic status + animated pickup bars */}
+        {/* Left: Mic status + animated pickup bars + live pitch badge */}
         <div className="flex items-center gap-2">
           <div
             className={`relative flex h-7 w-7 items-center justify-center rounded-full ${
@@ -42,12 +56,12 @@ export const VoiceHud: React.FC<VoiceHudProps> = ({
                 ? 'bg-cyan-500 text-white'
                 : isError
                   ? 'bg-red-500 text-white'
-                  : isHearingSound
+                  : activeAudio
                     ? 'bg-[#e62e8a] text-white'
                     : 'bg-slate-700 text-white'
             }`}
           >
-            {isHearingSound && !isError && (
+            {activeAudio && !isError && (
               <span className="absolute inset-0 rounded-full bg-[#e62e8a]/40 animate-ping" />
             )}
             <svg viewBox="0 0 24 24" className="relative h-4 w-4 fill-current">
@@ -65,12 +79,12 @@ export const VoiceHud: React.FC<VoiceHudProps> = ({
                     ? 'h-1.5 bg-red-300'
                     : voiceArmed
                       ? 'h-full bg-cyan-500 animate-mic-bar'
-                      : isHearingSound
+                      : activeAudio
                         ? 'h-full bg-[#e62e8a] animate-mic-bar'
                         : 'h-1.5 bg-slate-300'
                 }`}
                 style={
-                  (isHearingSound || voiceArmed) && !isError
+                  (activeAudio || voiceArmed) && !isError
                     ? { animationDelay: `${delay}ms` }
                     : undefined
                 }
@@ -84,11 +98,29 @@ export const VoiceHud: React.FC<VoiceHudProps> = ({
               : voiceArmed
                 ? 'VOICE LOCKED!'
                 : micStatus === 'listening'
-                  ? isHearingSound
+                  ? activeAudio
                     ? 'RECEIVING VOICE...'
                     : 'MIC LISTENING'
                   : 'CONNECTING MIC...'}
           </span>
+
+          {/* Live Pitch & Volume Telemetry Pill */}
+          {isPitchTracking && !isError && (
+            <span className="inline-flex items-center gap-1.5 rounded bg-white border border-slate-200 px-2 py-0.5 font-mono text-[10px] font-bold text-slate-700">
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  livePitchHz ? 'bg-[#e62e8a]' : 'bg-slate-300'
+                }`}
+              />
+              <span>PITCH: {livePitchHz ? `${livePitchHz}Hz` : '---'}</span>
+              <span className="hidden sm:inline-block h-1.5 w-10 overflow-hidden rounded-full bg-slate-200">
+                <span
+                  className="block h-full bg-[#e62e8a] transition-[width] duration-75"
+                  style={{ width: `${levelPercent}%` }}
+                />
+              </span>
+            </span>
+          )}
         </div>
 
         {/* Right: Armed Status Badge */}
@@ -98,7 +130,7 @@ export const VoiceHud: React.FC<VoiceHudProps> = ({
           </span>
         ) : !isError ? (
           <span className="text-[11px] font-medium text-slate-500">
-            「よろしくおねがいしまーす！」と叫びながらENTER
+            本家の抑揚で「よろしくおねがいしまーす！」と叫びながらENTER
           </span>
         ) : null}
       </div>
@@ -118,7 +150,7 @@ export const VoiceHud: React.FC<VoiceHudProps> = ({
                 : 'text-slate-400 italic'
             }`}
           >
-            {latestTranscript || '（音声を待機しています…）'}
+            {latestTranscript || '（音声・音程を待機しています…）'}
           </span>
         </div>
       )}
@@ -134,9 +166,9 @@ export const VoiceHud: React.FC<VoiceHudProps> = ({
       )}
 
       {/* Error Message & Chrome Recommendation */}
-      {errorMessage && (
+      {(errorMessage || pitchTrackerError) && (
         <p className="mt-1.5 text-xs font-medium leading-relaxed text-red-700">
-          {errorMessage}
+          {errorMessage ?? pitchTrackerError}
         </p>
       )}
     </div>

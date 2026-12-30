@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite --host --port 5178",
     "build": "tsc --noEmit && vite build",
-    "preview": "vite preview --host --port 4178"
+    "preview": "vite preview --host --port 4178",
+    "extract:pitch": "node scripts/extract_pitch.mjs"
   },
   "dependencies": {
     "katex": "^0.16.21",

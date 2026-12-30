@@ -5,7 +5,9 @@ import { CyberDesktopBackdrop } from './components/CyberDesktopBackdrop';
 import { AiMood, EnemyAiAvatar } from './components/EnemyAiAvatar';
 import { GiantEnterImpact } from './components/GiantEnterImpact';
 import { MathDisplay } from './components/MathDisplay';
+import { PitchComparisonChart } from './components/PitchComparisonChart';
 import { VoiceHud } from './components/VoiceHud';
+import { usePitchTracker } from './hooks/usePitchTracker';
 import { useVoiceRecognition } from './hooks/useVoiceRecognition';
 import {
   FailReason,
@@ -15,9 +17,12 @@ import {
   GradeId,
   GRADES,
   MathProblem,
+  PitchAnalysisResult,
+  PitchRank,
   SchoolLevel,
 } from './types/game';
 import { checkAnswer, generateProblem } from './utils/mathGenerator';
+import { PITCH_CONFIG } from './utils/pitchAnalysis';
 
 function formatElapsedTime(ms: number): string {
   const clamped = Math.max(0, Math.floor(ms));
@@ -27,6 +32,46 @@ function formatElapsedTime(ms: number): string {
   const min = Math.floor(totalSec / 60);
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${pad(min)}分${pad(sec)}.${pad(centis)}秒`;
+}
+
+function getRankTheme(rank: PitchRank): {
+  card: string;
+  badge: string;
+  score: string;
+} {
+  switch (rank) {
+    case 'SS':
+      return {
+        card: 'border-amber-300 bg-gradient-to-r from-amber-50 via-pink-50 to-cyan-50 shadow-[0_6px_24px_rgba(230,46,138,0.22)]',
+        badge:
+          'bg-gradient-to-r from-amber-400 via-[#e62e8a] to-fuchsia-600 text-white shadow-md',
+        score: 'text-[#e62e8a]',
+      };
+    case 'S':
+      return {
+        card: 'border-pink-300 bg-gradient-to-r from-pink-50 to-cyan-50 shadow-[0_4px_18px_rgba(230,46,138,0.16)]',
+        badge: 'bg-gradient-to-r from-[#e62e8a] to-cyan-500 text-white shadow',
+        score: 'text-[#e62e8a]',
+      };
+    case 'A':
+      return {
+        card: 'border-cyan-300 bg-cyan-50/80',
+        badge: 'bg-gradient-to-r from-cyan-500 to-blue-600 text-white shadow-sm',
+        score: 'text-cyan-700',
+      };
+    case 'B':
+      return {
+        card: 'border-emerald-300 bg-emerald-50/80',
+        badge: 'bg-emerald-600 text-white shadow-sm',
+        score: 'text-emerald-700',
+      };
+    default:
+      return {
+        card: 'border-red-400 bg-red-950/60',
+        badge: 'bg-red-600 text-white',
+        score: 'text-red-400',
+      };
+  }
 }
 
 const LEVEL_SECTIONS: Array<{
@@ -84,6 +129,8 @@ export default function App() {
     },
   });
 
+  const pitchTracker = usePitchTracker();
+
   latestTranscriptRef.current = voice.latestTranscript;
 
   const stopTimerLoop = useCallback(() => {
@@ -117,10 +164,12 @@ export default function App() {
       currentProblem: MathProblem,
       userAns: string,
       elapsedMs: number,
-      remMs: number
+      remMs: number,
+      pitch?: PitchAnalysisResult
     ) => {
       stopTimerLoop();
       voice.stopListening();
+      pitchTracker.stopTracking();
       soundEngine.fadeOutBgm(350);
       soundEngine.playFailAlarm();
 
@@ -132,13 +181,14 @@ export default function App() {
         recognizedText: latestTranscriptRef.current,
         elapsedMs,
         remainingMs: remMs,
+        pitch,
         failReason,
         failTitle,
         failDetail,
       });
       setPhase('defeat');
     },
-    [stopTimerLoop, voice]
+    [stopTimerLoop, voice, pitchTracker]
   );
 
   const triggerTimeout = useCallback(
@@ -146,6 +196,7 @@ export default function App() {
       if (submittedRef.current) return;
       submittedRef.current = true;
       setRemainingMs(0);
+      const pitchSnapshot = pitchTracker.analyzeRecentUtterance();
       finishWithDefeat(
         'timeout',
         '時間切れ！',
@@ -153,10 +204,11 @@ export default function App() {
         currentProblem,
         answerInput.trim(),
         totalMs,
-        0
+        0,
+        pitchSnapshot
       );
     },
-    [answerInput, finishWithDefeat]
+    [answerInput, finishWithDefeat, pitchTracker]
   );
 
   const startGame = useCallback(
@@ -178,9 +230,10 @@ export default function App() {
       setRemainingMs(totalMs);
       setPhase('playing');
 
-      // Start BGM & Speech Recognition immediately
+      // Start BGM, Speech Recognition, and real-time Pitch Ring Buffer cleanly
       soundEngine.startBgm(true);
       voice.startListening();
+      void pitchTracker.startTracking();
 
       // Start drift-free high-precision countdown
       const now = performance.now();
@@ -225,7 +278,7 @@ export default function App() {
         }
       }, 60);
     },
-    [selectedGradeId, clearImpactTimer, stopTimerLoop, voice, triggerTimeout]
+    [selectedGradeId, clearImpactTimer, stopTimerLoop, voice, pitchTracker, triggerTimeout]
   );
 
   const returnToTitle = useCallback(() => {
@@ -234,15 +287,16 @@ export default function App() {
     clearImpactTimer();
     stopTimerLoop();
     voice.stopListening();
+    pitchTracker.stopTracking();
     soundEngine.stopBgm();
     setPhase('title');
     setRemainingMs(getGradeInfo(selectedGradeId).timeLimitSec * 1000);
-  }, [clearImpactTimer, stopTimerLoop, voice, selectedGradeId]);
+  }, [clearImpactTimer, stopTimerLoop, voice, pitchTracker, selectedGradeId]);
 
   const handleSubmit = useCallback(async () => {
     if (phase !== 'playing' || !problem || submittedRef.current) return;
 
-    // Freeze time immediately upon pressing Enter so the 0.8s voice grace window never penalizes the player
+    // Freeze time immediately upon pressing Enter so the voice grace window never penalizes the player
     submittedRef.current = true;
     stopTimerLoop();
     const now = performance.now();
@@ -251,6 +305,7 @@ export default function App() {
     setRemainingMs(frozenRemaining);
 
     if (frozenRemaining <= 0) {
+      const pitchSnapshot = pitchTracker.analyzeRecentUtterance();
       finishWithDefeat(
         'timeout',
         '時間切れ！',
@@ -258,12 +313,14 @@ export default function App() {
         problem,
         answerInput.trim(),
         getGradeInfo(problem.grade).timeLimitSec * 1000,
-        0
+        0,
+        pitchSnapshot
       );
       return;
     }
 
-    // Check voice: instant if already detected in the last 5s; otherwise wait briefly (~0.8s)
+    // Check voice text: instant if already detected in the last 5s; otherwise wait briefly (~0.8s)
+    // Keep pitchTracker running during this brief wait so trailing "まーーーす！" is captured!
     let voiceMatched = voice.hasRecentMatch(5000);
     if (!voiceMatched && voice.supported && voice.micStatus !== 'denied') {
       setPhase('judging');
@@ -272,11 +329,14 @@ export default function App() {
       voiceMatched = await voice.waitForPhraseMatch(waitMs);
     }
 
+    // Analyze pitch contour from the last ~5 seconds ring buffer BEFORE stopping the mic
+    const pitchResult = pitchTracker.analyzeRecentUtterance();
     const mathResult = checkAnswer(answerInput, problem);
 
-    if (mathResult.ok && voiceMatched) {
+    if (mathResult.ok && voiceMatched && pitchResult.passed) {
       // VICTORY! Trigger Giant ENTER Slam + Pure White Flash + Violent Screen Shake!
       voice.stopListening();
+      pitchTracker.stopTracking();
       soundEngine.stopBgm();
       soundEngine.playEnterImpact();
 
@@ -288,6 +348,7 @@ export default function App() {
         recognizedText: latestTranscriptRef.current || 'よろしくおねがいしまーす！',
         elapsedMs,
         remainingMs: frozenRemaining,
+        pitch: pitchResult,
       };
       setResult(clearResult);
       setPhase('impact');
@@ -301,15 +362,27 @@ export default function App() {
     }
 
     // Determine clear, specific failure reason
-    if (!mathResult.ok && !voiceMatched) {
+    if (mathResult.ok && voiceMatched && !pitchResult.passed) {
       finishWithDefeat(
-        'both_failed',
-        '計算が不正解＆掛け声が聞こえなかった！',
-        '答えを見直しつつ、「よろしくおねがいしまーす！」とハッキリ叫びながらENTERを押そう！',
+        'pitch_mismatch',
+        `音程（イントネーション）が本家と違いすぎる！（一致度${pitchResult.score}%）`,
+        `計算も掛け声の言葉も合っていたが、音程一致度が合格ライン（${PITCH_CONFIG.PASS_SCORE_THRESHOLD}%）に届かなかった！比較グラフを見て本家の抑揚を再現しよう！`,
         problem,
         answerInput.trim(),
         elapsedMs,
-        frozenRemaining
+        frozenRemaining,
+        pitchResult
+      );
+    } else if (!mathResult.ok && !voiceMatched) {
+      finishWithDefeat(
+        'both_failed',
+        '計算が不正解＆掛け声が聞こえなかった！',
+        '答えを見直しつつ、本家のイントネーションで「よろしくおねがいしまーす！」と叫びながらENTERを押そう！',
+        problem,
+        answerInput.trim(),
+        elapsedMs,
+        frozenRemaining,
+        pitchResult
       );
     } else if (!mathResult.ok && mathResult.unreducedFraction) {
       finishWithDefeat(
@@ -319,27 +392,30 @@ export default function App() {
         problem,
         answerInput.trim(),
         elapsedMs,
-        frozenRemaining
+        frozenRemaining,
+        pitchResult
       );
     } else if (!mathResult.ok) {
       finishWithDefeat(
         'wrong_answer',
         '計算が不正解！',
-        `掛け声は完璧だったが、計算の答えが違っていた！（正解: ${problem.answer}）`,
+        `計算の答えが違っていた！（正解: ${problem.answer} ／ 音程一致度: ${pitchResult.score}%）`,
         problem,
         answerInput.trim(),
         elapsedMs,
-        frozenRemaining
+        frozenRemaining,
+        pitchResult
       );
     } else {
       finishWithDefeat(
         'voice_missing',
         '「よろしくおねがいしまーす！」が聞こえなかった！',
-        '計算は正解！マイクに向かって「よろしくおねがいしまーす！」と叫びながらENTERを押そう！',
+        '計算は正解！マイクに向かって「よろしくおねがいしまーす！」とハッキリ叫びながらENTERを押そう！',
         problem,
         answerInput.trim(),
         elapsedMs,
-        frozenRemaining
+        frozenRemaining,
+        pitchResult
       );
     }
   }, [
@@ -347,6 +423,7 @@ export default function App() {
     problem,
     stopTimerLoop,
     voice,
+    pitchTracker,
     answerInput,
     clearImpactTimer,
     finishWithDefeat,
@@ -510,14 +587,14 @@ export default function App() {
               {/* Title Logo & Rule Description */}
               <div className="text-center space-y-2">
                 <div className="inline-flex items-center gap-1.5 rounded-full border border-pink-200 bg-pink-50 px-3 py-0.5 font-mono text-[11px] font-bold tracking-widest text-[#e62e8a]">
-                  OZ SATELLITE INTERCEPT SIMULATOR
+                  OZ SATELLITE INTERCEPT SIMULATOR // VOICE PITCH SYNC
                 </div>
                 <h1 className="text-3xl sm:text-4xl font-black tracking-tight text-[#14171f]">
                   サマーウォーズ
                   <span className="text-[#e62e8a]">ごっこ</span>
                 </h1>
                 <p className="mx-auto max-w-xl text-xs sm:text-sm font-medium leading-relaxed text-slate-600">
-                  敵AIが出す計算問題を制限時間内に解いて答えを入力し、マイクに向かって
+                  敵AIが出す計算問題を制限時間内に解いて答えを入力し、本家そっくりの抑揚で
                   <span className="mx-1 font-extrabold text-[#e62e8a]">
                     「よろしくおねがいしまーす！」
                   </span>
@@ -525,8 +602,16 @@ export default function App() {
                   <span className="mx-1 inline-block rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[11px] font-bold text-white">
                     ENTER
                   </span>
-                  を押して地球を守れ！
+                  を叩き込め！
                 </p>
+                <div className="inline-flex flex-wrap items-center justify-center gap-1.5 text-[11px] font-bold text-slate-600">
+                  <span className="rounded bg-slate-100 px-2 py-0.5">① 時間内に送信</span>
+                  <span className="rounded bg-slate-100 px-2 py-0.5">② 計算正解</span>
+                  <span className="rounded bg-slate-100 px-2 py-0.5">③ 掛け声認識</span>
+                  <span className="rounded bg-pink-100 text-[#e62e8a] px-2 py-0.5">
+                    ④ 音程一致度 {PITCH_CONFIG.PASS_SCORE_THRESHOLD}%以上（RANK B〜SS）
+                  </span>
+                </div>
               </div>
 
               {/* Difficulty Selector: All 12 Grades */}
@@ -622,14 +707,14 @@ export default function App() {
                         {!voice.supported
                           ? '音声認識非対応ブラウザです'
                           : voice.micStatus === 'ready'
-                            ? 'マイク準備OK！音声認識が利用できます'
+                            ? 'マイク準備OK！音声認識＆音程分析が利用できます'
                             : voice.micStatus === 'denied'
                               ? 'マイクの使用が拒否されています'
-                              : 'プレイにはマイクの音声認識を使用します'}
+                              : 'プレイにはマイクの音声認識・音程分析を使用します'}
                       </div>
                       <div className="text-[11px] opacity-85">
                         {voice.errorMessage ??
-                          'Google Chrome（PC / Android）の最新バージョン推奨'}
+                          'Google Chrome（PC / Android・HTTPS環境）推奨 ／ 声の高さは男女問わず自動補正されます'}
                       </div>
                     </div>
                   </div>
@@ -816,10 +901,10 @@ export default function App() {
                     {phase === 'judging' ? (
                       <>
                         <span className="font-mono text-xs font-bold tracking-widest animate-pulse">
-                          VERIFYING VOICE...
+                          ANALYZING PITCH...
                         </span>
                         <span className="mt-1 text-lg font-black">
-                          音声判定中…
+                          音声・音程判定中…
                         </span>
                       </>
                     ) : (
@@ -841,7 +926,7 @@ export default function App() {
                   </button>
                 </div>
 
-                {/* Live Voice Recognition HUD */}
+                {/* Live Voice & Pitch Recognition HUD */}
                 <VoiceHud
                   supported={voice.supported}
                   micStatus={voice.micStatus}
@@ -850,13 +935,17 @@ export default function App() {
                   latestTranscript={voice.latestTranscript}
                   voiceArmed={voice.voiceArmed}
                   armedProgress={voice.armedProgress}
+                  livePitchHz={pitchTracker.livePitchHz}
+                  liveRms={pitchTracker.liveRms}
+                  isPitchTracking={pitchTracker.isTracking}
+                  pitchTrackerError={pitchTracker.trackerError}
                 />
               </div>
             </div>
           )}
 
         {/* ============================================================
-            PHASE 3: VICTORY RESULT SCREEN
+            PHASE 3: VICTORY RESULT SCREEN (WITH RANK & PITCH GRAPH)
            ============================================================ */}
         {phase === 'victory' && result && (
           <div className="bg-white p-5 sm:p-8 text-center space-y-5">
@@ -868,13 +957,60 @@ export default function App() {
               <h2 className="text-3xl sm:text-5xl font-black tracking-tight text-transparent bg-clip-text bg-gradient-to-r from-[#e62e8a] via-[#ff4fa3] to-cyan-500">
                 地球は守られた！
               </h2>
-              <p className="text-xs sm:text-sm font-bold text-slate-600">
-                見事な計算と渾身の「よろしくおねがいしまーす！」で敵AIを撃破した！
-              </p>
             </div>
 
+            {/* Pitch Sync Rank Banner */}
+            {result.pitch && (
+              <div
+                className={`mx-auto max-w-2xl rounded-2xl border-2 p-4 sm:p-5 ${
+                  getRankTheme(result.pitch.rank).card
+                }`}
+              >
+                <div className="flex flex-col sm:flex-row items-center justify-between gap-3">
+                  <div className="flex items-center gap-3.5">
+                    <div
+                      className={`rounded-xl px-4 py-2 font-timer text-3xl sm:text-4xl font-black tracking-wider ${
+                        getRankTheme(result.pitch.rank).badge
+                      }`}
+                    >
+                      {result.pitch.rankLabel}
+                    </div>
+                    <div className="text-left">
+                      <div className="text-[11px] font-mono font-bold tracking-widest text-slate-500">
+                        INTONATION SYNC EVALUATION
+                      </div>
+                      <div className="text-sm sm:text-lg font-black text-slate-900">
+                        「{result.pitch.rankComment}」
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="text-center sm:text-right shrink-0">
+                    <div className="text-[11px] font-bold text-slate-500">
+                      音程一致度スコア
+                    </div>
+                    <div
+                      className={`font-timer text-4xl sm:text-5xl font-black leading-none tabular-nums ${
+                        getRankTheme(result.pitch.rank).score
+                      }`}
+                    >
+                      {result.pitch.score}
+                      <span className="text-2xl ml-0.5">%</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Pitch Comparison Graph */}
+            {result.pitch && (
+              <div className="mx-auto max-w-2xl">
+                <PitchComparisonChart pitch={result.pitch} theme="light" />
+              </div>
+            )}
+
             {/* Stats Row */}
-            <div className="mx-auto max-w-xl grid grid-cols-3 gap-2.5 sm:gap-4">
+            <div className="mx-auto max-w-2xl grid grid-cols-3 gap-2.5 sm:gap-4">
               <div className="rounded-xl border border-pink-200 bg-pink-50/70 p-3">
                 <div className="text-[11px] font-bold text-slate-500">
                   クリアタイム
@@ -902,7 +1038,7 @@ export default function App() {
             </div>
 
             {/* Problem & Shout Recap */}
-            <div className="mx-auto max-w-xl rounded-xl border border-slate-200 bg-[#f8fafc] p-4 text-left space-y-2.5">
+            <div className="mx-auto max-w-2xl rounded-xl border border-slate-200 bg-[#f8fafc] p-4 text-left space-y-2.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-extrabold text-slate-700">
                   出題された問題（{result.problem.category}）
@@ -952,19 +1088,21 @@ export default function App() {
         )}
 
         {/* ============================================================
-            PHASE 4: DEFEAT / SYSTEM COLLAPSE RESULT SCREEN
+            PHASE 4: DEFEAT / SYSTEM COLLAPSE RESULT SCREEN (WITH PITCH GRAPH)
            ============================================================ */}
         {phase === 'defeat' && result && (
           <div className="relative bg-[#14090e] text-white p-5 sm:p-8 text-center space-y-5 overflow-hidden">
             <div className="flex flex-col items-center gap-2">
               <div className="inline-flex items-center gap-2 rounded bg-red-600/90 px-3 py-1 font-mono text-xs font-black tracking-[0.2em] text-white shadow">
-                CRITICAL FAILURE // SYSTEM BREACH
+                {result.failReason === 'pitch_mismatch'
+                  ? 'VOICE SYNC FAILURE // INTONATION MISMATCH'
+                  : 'CRITICAL FAILURE // SYSTEM BREACH'}
               </div>
 
               <div className="mt-1 flex items-center justify-center gap-4">
                 <EnemyAiAvatar mood="triumph" />
                 <div className="text-left">
-                  <h2 className="text-2xl sm:text-3xl font-black text-red-400">
+                  <h2 className="text-xl sm:text-3xl font-black text-red-400">
                     {result.failTitle}
                   </h2>
                   <p className="mt-1 text-xs sm:text-sm font-medium text-red-100/90 max-w-md">
@@ -974,8 +1112,15 @@ export default function App() {
               </div>
             </div>
 
+            {/* Pitch Comparison Graph on Defeat (especially prominent for pitch_mismatch!) */}
+            {result.pitch && (
+              <div className="mx-auto max-w-2xl">
+                <PitchComparisonChart pitch={result.pitch} theme="dark" />
+              </div>
+            )}
+
             {/* Diagnostic Breakdown */}
-            <div className="mx-auto max-w-xl rounded-xl border border-red-500/40 bg-black/50 p-4 text-left space-y-3">
+            <div className="mx-auto max-w-2xl rounded-xl border border-red-500/40 bg-black/50 p-4 text-left space-y-3">
               <div className="flex items-center justify-between text-xs font-mono text-red-300">
                 <span>
                   PROBLEM // {result.grade.label} {result.problem.category}
@@ -1008,14 +1153,19 @@ export default function App() {
                 </div>
 
                 <div className="rounded-lg border border-red-500/35 bg-red-950/50 p-2.5 space-y-1">
-                  <div className="text-red-300 font-bold">音声認識ログ</div>
+                  <div className="text-red-300 font-bold">音声・音程ログ</div>
                   <div className="text-white font-medium break-words">
                     {result.recognizedText
                       ? `「${result.recognizedText}」`
                       : '（音声が認識されませんでした）'}
                   </div>
+                  {result.pitch && (
+                    <div className="font-mono text-xs text-amber-300 font-bold">
+                      音程一致度：{result.pitch.score}%（合格ライン {PITCH_CONFIG.PASS_SCORE_THRESHOLD}%）
+                    </div>
+                  )}
                   <div className="text-[11px] text-red-200/80">
-                    コツ：「よろしくおねがいしまーす！」と言い終える瞬間〜直後にENTERを押すと成功しやすいです。
+                    コツ：「よろしく！」でグッと上げて「しまーーーす！」を高めに張り続けると高スコアになりやすいです。
                   </div>
                 </div>
               </div>
