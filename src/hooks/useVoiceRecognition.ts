@@ -29,6 +29,7 @@ export interface UseVoiceRecognitionReturn {
   armedProgress: number; // 0..1 remaining within 5-second match window
   requestMicPermission: () => Promise<boolean>;
   startListening: () => void;
+  retryConnection: () => void;
   stopListening: () => void;
   resetBuffer: () => void;
   hasRecentMatch: (windowMs?: number) => boolean;
@@ -37,6 +38,8 @@ export interface UseVoiceRecognitionReturn {
 }
 
 const MATCH_WINDOW_MS = 5000;
+const MAX_NETWORK_RETRIES = 2; // 1st failure -> retry #1 (1.2s), 2nd -> retry #2 (2.5s), 3rd -> stop cleanly
+const NETWORK_RETRY_DELAYS_MS = [1200, 2500];
 
 export function useVoiceRecognition(
   options: UseVoiceRecognitionOptions = {}
@@ -58,7 +61,11 @@ export function useVoiceRecognition(
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const shouldListenRef = useRef(false);
   const restartTimerRef = useRef<number | null>(null);
+  const stableTimerRef = useRef<number | null>(null);
   const soundDecayTimerRef = useRef<number | null>(null);
+
+  const consecutiveNetworkErrorsRef = useRef<number>(0);
+  const lastErrorWasNetworkRef = useRef<boolean>(false);
 
   const segmentsRef = useRef<TimedSegment[]>([]);
   const lastMatchedAtRef = useRef<number>(0);
@@ -69,6 +76,17 @@ export function useVoiceRecognition(
   const pendingWaitersRef = useRef<Array<(matched: boolean) => void>>([]);
   const onPhraseMatchedRef = useRef(options.onPhraseMatched);
   onPhraseMatchedRef.current = options.onPhraseMatched;
+
+  const clearTimers = useCallback(() => {
+    if (restartTimerRef.current !== null) {
+      window.clearTimeout(restartTimerRef.current);
+      restartTimerRef.current = null;
+    }
+    if (stableTimerRef.current !== null) {
+      window.clearTimeout(stableTimerRef.current);
+      stableTimerRef.current = null;
+    }
+  }, []);
 
   const pulseSoundActivity = useCallback(() => {
     setIsHearingSound(true);
@@ -107,13 +125,11 @@ export function useVoiceRecognition(
     setMicStatus('requesting');
     setErrorMessage(null);
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      // Fallback: let SpeechRecognition itself prompt when started
       setMicStatus('ready');
       return true;
     }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      // Immediately release the stream so SpeechRecognition never encounters a mic lock on mobile
       stream.getTracks().forEach((track) => track.stop());
       setMicStatus('ready');
       setErrorMessage(null);
@@ -129,10 +145,7 @@ export function useVoiceRecognition(
 
   const stopListening = useCallback(() => {
     shouldListenRef.current = false;
-    if (restartTimerRef.current !== null) {
-      window.clearTimeout(restartTimerRef.current);
-      restartTimerRef.current = null;
-    }
+    clearTimers();
     const rec = recognitionRef.current;
     recognitionRef.current = null;
     if (rec) {
@@ -153,7 +166,7 @@ export function useVoiceRecognition(
     setMicStatus((prev) =>
       prev === 'listening' || prev === 'requesting' ? 'ready' : prev
     );
-  }, []);
+  }, [clearTimers]);
 
   const createAndStartRecognition = useCallback(() => {
     const Ctor = getSpeechRecognitionCtor();
@@ -162,6 +175,9 @@ export function useVoiceRecognition(
       return;
     }
     if (!shouldListenRef.current) return;
+
+    clearTimers();
+    lastErrorWasNetworkRef.current = false;
 
     // Clean up any previous instance
     if (recognitionRef.current) {
@@ -183,7 +199,18 @@ export function useVoiceRecognition(
     rec.onstart = () => {
       if (!shouldListenRef.current) return;
       setMicStatus('listening');
-      setErrorMessage(null);
+      // Only clear a previous network warning once the session stays healthy for 2.5s
+      // (prevents rapid flicker when network errors occur immediately after start).
+      if (consecutiveNetworkErrorsRef.current === 0) {
+        setErrorMessage(null);
+      } else {
+        stableTimerRef.current = window.setTimeout(() => {
+          if (shouldListenRef.current) {
+            consecutiveNetworkErrorsRef.current = 0;
+            setErrorMessage(null);
+          }
+        }, 2500);
+      }
     };
 
     rec.onsoundstart = () => {
@@ -199,7 +226,12 @@ export function useVoiceRecognition(
       const now = Date.now();
       pulseSoundActivity();
 
-      // Update segments from event.resultIndex onward
+      // Receiving a real result proves the speech server connection is healthy
+      if (consecutiveNetworkErrorsRef.current > 0) {
+        consecutiveNetworkErrorsRef.current = 0;
+        setErrorMessage(null);
+      }
+
       const currentSegs = segmentsRef.current;
       for (let i = event.resultIndex; i < event.results.length; i++) {
         const res = event.results[i];
@@ -223,7 +255,6 @@ export function useVoiceRecognition(
         }
       }
 
-      // Keep only segments updated within the last 5 seconds so stale phrases never re-trigger
       const recentSegs = currentSegs.filter(
         (s) => now - s.updatedAt <= MATCH_WINDOW_MS
       );
@@ -232,7 +263,6 @@ export function useVoiceRecognition(
       const combinedPrimary = recentSegs.map((s) => s.text).join(' ').trim();
       setLatestTranscript(combinedPrimary);
 
-      // Build candidate strings (combined recent primary + combinations with latest alternatives)
       const candidates: string[] = [combinedPrimary];
       const latestSeg = recentSegs[recentSegs.length - 1];
       if (latestSeg) {
@@ -265,6 +295,11 @@ export function useVoiceRecognition(
 
     rec.onerror = (event) => {
       if (!shouldListenRef.current) return;
+      if (stableTimerRef.current !== null) {
+        window.clearTimeout(stableTimerRef.current);
+        stableTimerRef.current = null;
+      }
+
       if (
         event.error === 'not-allowed' ||
         event.error === 'service-not-allowed'
@@ -275,6 +310,7 @@ export function useVoiceRecognition(
           'マイクへのアクセスが拒否されました。ブラウザ設定でマイクを許可し、Google Chrome（HTTPS環境）でご利用ください。'
         );
       } else if (event.error === 'audio-capture') {
+        shouldListenRef.current = false;
         setMicStatus('error');
         setErrorMessage(
           'マイクデバイスが見つかりません。マイクが接続されているか確認してください。'
@@ -282,36 +318,60 @@ export function useVoiceRecognition(
       } else if (event.error === 'no-speech' || event.error === 'aborted') {
         // Normal idle timeout during continuous listening; onend will restart cleanly.
       } else if (event.error === 'network') {
-        setErrorMessage(
-          '音声認識サーバーとの通信が一時的に不安定です。再接続しています…'
-        );
+        lastErrorWasNetworkRef.current = true;
+        consecutiveNetworkErrorsRef.current += 1;
+        if (consecutiveNetworkErrorsRef.current > MAX_NETWORK_RETRIES) {
+          // Stop infinite retry/flicker loop when speech server is persistently blocked
+          shouldListenRef.current = false;
+          setMicStatus('network_unavailable');
+          setErrorMessage(
+            '音声認識サーバー（Google）へ接続できませんでした。アプリ内ブラウザ・Brave・一部Chromium系ブラウザやVPN環境では Web Speech API が利用できない場合があります。通常の Google Chrome / Microsoft Edge で開くか、右の「音程判定のみで遊ぶ」をお試しください。'
+          );
+        } else {
+          setErrorMessage(
+            `音声認識サーバーへ再接続しています…（${consecutiveNetworkErrorsRef.current}/${MAX_NETWORK_RETRIES}）`
+          );
+        }
       }
     };
 
     rec.onend = () => {
+      if (stableTimerRef.current !== null) {
+        window.clearTimeout(stableTimerRef.current);
+        stableTimerRef.current = null;
+      }
       if (!shouldListenRef.current) return;
-      // Chrome stops continuous recognition after ~60s of silence; restart seamlessly.
-      // Reset indices for the fresh session while preserving lastMatchedAtRef!
+
       segmentsRef.current = [];
+
+      // Use exponential backoff on network errors instead of tight 150ms loop
+      const delayMs = lastErrorWasNetworkRef.current
+        ? NETWORK_RETRY_DELAYS_MS[
+            Math.min(
+              NETWORK_RETRY_DELAYS_MS.length - 1,
+              Math.max(0, consecutiveNetworkErrorsRef.current - 1)
+            )
+          ]
+        : 200;
+
       restartTimerRef.current = window.setTimeout(() => {
         if (shouldListenRef.current) {
           createAndStartRecognition();
         }
-      }, 150);
+      }, delayMs);
     };
 
     recognitionRef.current = rec;
     try {
       rec.start();
     } catch {
-      // Retry shortly if already starting
       restartTimerRef.current = window.setTimeout(() => {
         if (shouldListenRef.current) {
           createAndStartRecognition();
         }
-      }, 300);
+      }, 400);
     }
-  }, [pulseSoundActivity, resolvePendingWaiters]);
+  }, [clearTimers, pulseSoundActivity, resolvePendingWaiters]);
 
   const startListening = useCallback(() => {
     if (!supported) {
@@ -319,11 +379,23 @@ export function useVoiceRecognition(
       return;
     }
     resetBuffer();
+    consecutiveNetworkErrorsRef.current = 0;
+    lastErrorWasNetworkRef.current = false;
     shouldListenRef.current = true;
     setMicStatus('requesting');
     setErrorMessage(null);
     createAndStartRecognition();
   }, [supported, resetBuffer, createAndStartRecognition]);
+
+  const retryConnection = useCallback(() => {
+    if (!supported) return;
+    consecutiveNetworkErrorsRef.current = 0;
+    lastErrorWasNetworkRef.current = false;
+    shouldListenRef.current = true;
+    setMicStatus('requesting');
+    setErrorMessage(null);
+    createAndStartRecognition();
+  }, [supported, createAndStartRecognition]);
 
   const hasRecentMatch = useCallback((windowMs = MATCH_WINDOW_MS): boolean => {
     if (lastMatchedAtRef.current === 0) return false;
@@ -360,7 +432,6 @@ export function useVoiceRecognition(
     [hasRecentMatch]
   );
 
-  // Smoothly update the 5-second voice-armed gauge bar
   useEffect(() => {
     const interval = window.setInterval(() => {
       if (lastMatchedAtRef.current === 0) {
@@ -380,7 +451,6 @@ export function useVoiceRecognition(
     return () => window.clearInterval(interval);
   }, []);
 
-  // Cleanup on unmount
   useEffect(() => {
     return () => {
       stopListening();
@@ -400,6 +470,7 @@ export function useVoiceRecognition(
     armedProgress,
     requestMicPermission,
     startListening,
+    retryConnection,
     stopListening,
     resetBuffer,
     hasRecentMatch,

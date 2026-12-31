@@ -90,6 +90,7 @@ export type MicStatus =
   | 'ready'
   | 'listening'
   | 'denied'
+  | 'network_unavailable'
   | 'error';
 
 export const GRADES: GradeInfo[] = [

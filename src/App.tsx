@@ -108,6 +108,7 @@ export default function App() {
   const [remainingMs, setRemainingMs] = useState(60_000);
   const [result, setResult] = useState<GameResult | null>(null);
   const [muted, setMuted] = useState(false);
+  const [pitchOnlyMode, setPitchOnlyMode] = useState(false);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const rafRef = useRef<number | null>(null);
@@ -230,9 +231,11 @@ export default function App() {
       setRemainingMs(totalMs);
       setPhase('playing');
 
-      // Start BGM, Speech Recognition, and real-time Pitch Ring Buffer cleanly
+      // Start BGM, Speech Recognition (unless pitch-only fallback is active), and real-time Pitch Ring Buffer
       soundEngine.startBgm(true);
-      voice.startListening();
+      if (!pitchOnlyMode) {
+        voice.startListening();
+      }
       void pitchTracker.startTracking();
 
       // Start drift-free high-precision countdown
@@ -278,7 +281,7 @@ export default function App() {
         }
       }, 60);
     },
-    [selectedGradeId, clearImpactTimer, stopTimerLoop, voice, pitchTracker, triggerTimeout]
+    [selectedGradeId, clearImpactTimer, stopTimerLoop, voice, pitchTracker, pitchOnlyMode, triggerTimeout]
   );
 
   const returnToTitle = useCallback(() => {
@@ -321,8 +324,13 @@ export default function App() {
 
     // Check voice text: instant if already detected in the last 5s; otherwise wait briefly (~0.8s)
     // Keep pitchTracker running during this brief wait so trailing "まーーーす！" is captured!
-    let voiceMatched = voice.hasRecentMatch(5000);
-    if (!voiceMatched && voice.supported && voice.micStatus !== 'denied') {
+    let voiceMatched = pitchOnlyMode || voice.hasRecentMatch(5000);
+    if (
+      !voiceMatched &&
+      voice.supported &&
+      voice.micStatus !== 'denied' &&
+      voice.micStatus !== 'network_unavailable'
+    ) {
       setPhase('judging');
       const waitMs =
         voice.hasRecentPartial(5000) || voice.isHearingSound ? 820 : 520;
@@ -345,7 +353,9 @@ export default function App() {
         grade: getGradeInfo(problem.grade),
         problem,
         userAnswer: answerInput.trim(),
-        recognizedText: latestTranscriptRef.current || 'よろしくおねがいしまーす！',
+        recognizedText: pitchOnlyMode
+          ? '（音程判定モードでクリア）'
+          : latestTranscriptRef.current || 'よろしくおねがいしまーす！',
         elapsedMs,
         remainingMs: frozenRemaining,
         pitch: pitchResult,
@@ -424,6 +434,7 @@ export default function App() {
     stopTimerLoop,
     voice,
     pitchTracker,
+    pitchOnlyMode,
     answerInput,
     clearImpactTimer,
     finishWithDefeat,
@@ -939,6 +950,23 @@ export default function App() {
                   liveRms={pitchTracker.liveRms}
                   isPitchTracking={pitchTracker.isTracking}
                   pitchTrackerError={pitchTracker.trackerError}
+                  pitchOnlyMode={pitchOnlyMode}
+                  onRetrySpeech={() => {
+                    setPitchOnlyMode(false);
+                    voice.retryConnection();
+                  }}
+                  onTogglePitchOnlyMode={() => {
+                    soundEngine.playUiClick();
+                    setPitchOnlyMode((prev) => {
+                      const next = !prev;
+                      if (next) {
+                        voice.stopListening();
+                      } else {
+                        voice.retryConnection();
+                      }
+                      return next;
+                    });
+                  }}
                 />
               </div>
             </div>
